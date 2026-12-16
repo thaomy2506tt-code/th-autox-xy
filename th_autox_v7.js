@@ -4,7 +4,9 @@ auto.waitFor();
 
 function hypot(a, b) { return Math.sqrt(a * a + b * b); }
 function sgn(v) { return v > 0 ? 1 : (v < 0 ? -1 : 0); }
-const STORAGE = storages.create("th_autox_v7");
+
+const STORAGE = storages.create("th_autox_v8");
+const OLD_STORAGE = storages.create("th_autox_v7");
 const REF_W = 720;
 const REF_H = 1280;
 
@@ -65,9 +67,9 @@ for (let ch in RAW_TMPLS) {
 let state = {
   running: false,
   minimized: false,
-  joyRel: STORAGE.get("joyRel", { x: 0.535, y: 0.615 }),
-  waypointsText: STORAGE.get("waypointsText", "5,-2; 12,-2; 12,5"),
-  waitSec: Number(STORAGE.get("waitSec", 8)) || 8,
+  joyRel: STORAGE.get("joyRel", { x: 0.50, y: 0.71 }),
+  waypointsText: STORAGE.get("waypointsText", OLD_STORAGE.get("waypointsText", "5,-2; 12,-2; 12,5")),
+  waitSec: Number(STORAGE.get("waitSec", OLD_STORAGE.get("waitSec", 8))) || 8,
   tol: Number(STORAGE.get("tol", 0)) || 0,
   centerTile: STORAGE.get("centerTile", true),
   huntMobs: STORAGE.get("huntMobs", true),
@@ -124,7 +126,6 @@ function readXYFromImage(img) {
   let pixels = java.lang.reflect.Array.newInstance(java.lang.Integer.TYPE, w * h);
   bmp.getPixels(pixels, 0, w, sx, sy, w, h);
 
-  // Normalize onto 108x28 grid if device resolution differs from 720x1280
   let gw = 108, gh = 28;
   let mask = new Array(gw * gh);
   let rowSums = new Array(gh);
@@ -283,7 +284,6 @@ function detectMobOnImage(img) {
   let vh = bmp.getHeight();
   if (vw < 200 || vh < 200) return null;
 
-  // Sample region y=190..990, x=70..650 at 2x downsample (360x640 equivalent)
   let W = 360, H = 640;
   let rx0 = Math.round((35 / W) * vw);
   let ry0 = Math.round((95 / H) * vh);
@@ -292,85 +292,75 @@ function detectMobOnImage(img) {
   let pixels = java.lang.reflect.Array.newInstance(java.lang.Integer.TYPE, rwFull * rhFull);
   bmp.getPixels(pixels, 0, rwFull, rx0, ry0, rwFull, rhFull);
 
-  let sw = 290, sh = 400; // x: 35..324, y: 95..494 in 360x640
-  let R = new Array(sw * sh);
-  let G = new Array(sw * sh);
-  let B = new Array(sw * sh);
-  let red = new Array(sw * sh);
-  for (let y = 0; y < sh; y++) {
-    let py = Math.min(rhFull - 1, Math.floor((y * rhFull) / sh));
-    for (let x = 0; x < sw; x++) {
-      let px = Math.min(rwFull - 1, Math.floor((x * rwFull) / sw));
-      let c = pixels[py * rwFull + px];
-      let r = (c >> 16) & 0xff;
-      let g = (c >> 8) & 0xff;
-      let b = c & 0xff;
-      let idx = y * sw + x;
-      R[idx] = r;
-      G[idx] = g;
-      B[idx] = b;
-      if (r >= 88 && r <= 215 && g <= 48 && b <= 52 && r > g * 2.2 && r > b * 2.1) {
-        red[idx] = 1;
-      }
-    }
+  let sw = 290, sh = 400;
+  let stepX = rwFull / sw;
+  let stepY = rhFull / sh;
+  function pxAt(y, x) {
+    let py = Math.min(rhFull - 1, Math.floor(y * stepY));
+    let px = Math.min(rwFull - 1, Math.floor(x * stepX));
+    return pixels[py * rwFull + px];
+  }
+  function isRedVal(c) {
+    let r = (c >> 16) & 0xff;
+    let g = (c >> 8) & 0xff;
+    let b = c & 0xff;
+    return r >= 88 && r <= 215 && g <= 48 && b <= 52 && r > g * 2.2 && r > b * 2.1;
   }
 
-  let visited = new Array(sw * sh);
   let best = null, bestDist = 1e9;
   let cx = 180, cy = 315;
-
-  for (let y = 0; y < sh; y++) {
+  // Scan every 2nd row first for speed in Rhino, then refine exact band
+  for (let y = 0; y < sh; y += 2) {
     let absY = y + 95;
     let x = 0;
     while (x < sw) {
       let absX = x + 35;
       if (absY < 225 && absX > 255) break;
       if (absY > 385 && absX > 290) break;
-      if (absX < 60 && absY > 260 && absY < 335) { x++; continue; }
-      if (absX < 68 && absY > 435) { x++; continue; }
-      let p = y * sw + x;
-      if (!visited[p] && red[p]) {
+      if (absX < 60 && absY > 260 && absY < 335) { x += 2; continue; }
+      if (absX < 68 && absY > 435) { x += 2; continue; }
+      if (isRedVal(pxAt(y, x))) {
         let x0 = x;
-        while (x < sw && red[y * sw + x]) x++;
+        while (x0 > 0 && isRedVal(pxAt(y, x0 - 1))) x0--;
+        while (x < sw && isRedVal(pxAt(y, x))) x++;
         let x1 = x - 1;
         let runW = x1 - x0 + 1;
         if (runW >= 10 && runW <= 28) {
+          let y0 = y;
+          while (y0 > 0 && isRedVal(pxAt(y0 - 1, Math.floor((x0 + x1) / 2)))) y0--;
           let y1 = y;
-          while (y1 + 1 < sh) {
-            let cnt = 0;
-            for (let xx = x0; xx <= x1; xx++) if (red[(y1 + 1) * sw + xx]) cnt++;
-            if (cnt >= runW * 0.6) y1++;
-            else break;
-          }
-          let bh = y1 - y + 1;
-          for (let yy = y; yy <= y1; yy++) for (let xx = x0; xx <= x1; xx++) visited[yy * sw + xx] = 1;
+          while (y1 + 1 < sh && isRedVal(pxAt(y1 + 1, Math.floor((x0 + x1) / 2)))) y1++;
+          let bh = y1 - y0 + 1;
           if (bh >= 2 && bh <= 5) {
             let shield = 0;
             let lx0 = Math.max(0, x0 - 10);
-            for (let yy = Math.max(0, y - 4); yy <= Math.min(sh - 1, y1 + 4); yy++) {
+            for (let yy = Math.max(0, y0 - 4); yy <= Math.min(sh - 1, y1 + 4); yy++) {
               for (let xx = lx0; xx <= x0; xx++) {
-                let ii = yy * sw + xx;
-                if (B[ii] > 110 && B[ii] > R[ii] + 25) shield++;
+                let c = pxAt(yy, xx);
+                let r = (c >> 16) & 0xff, b = c & 0xff;
+                if (b > 110 && b > r + 25) shield++;
               }
             }
             let whitePx = 0;
-            for (let yy = Math.max(0, y - 13); yy < Math.max(0, y - 3); yy++) {
-              for (let xx = x0; xx <= x1; xx++) {
-                let ii = yy * sw + xx;
-                if (R[ii] > 155 && G[ii] > 155 && B[ii] > 155) whitePx++;
+            for (let yy = Math.max(0, y0 - 13); yy < Math.max(0, y0 - 3); yy += 2) {
+              for (let xx = x0; xx <= x1; xx += 2) {
+                let c = pxAt(yy, xx);
+                let r = (c >> 16) & 0xff, g = (c >> 8) & 0xff, b = c & 0xff;
+                if (r > 155 && g > 155 && b > 155) whitePx++;
               }
             }
             let darkAbv = 0, darkTot = 0;
-            for (let yy = Math.max(0, y - 2); yy < y; yy++) {
-              for (let xx = x0; xx <= x1; xx++) {
-                let ii = yy * sw + xx;
+            for (let yy = Math.max(0, y0 - 2); yy < y0; yy++) {
+              for (let xx = x0; xx <= x1; xx += 2) {
+                let c = pxAt(yy, xx);
+                let r = (c >> 16) & 0xff, g = (c >> 8) & 0xff;
                 darkTot++;
-                if (R[ii] < 65 && G[ii] < 65) darkAbv++;
+                if (r < 65 && g < 65) darkAbv++;
               }
             }
-            if (shield < 3 && whitePx >= 4 && darkTot > 0 && darkAbv / darkTot >= 0.35) {
+            if (shield < 3 && whitePx >= 2 && darkTot > 0 && darkAbv / darkTot >= 0.35) {
               let mx = (x0 + x1) * 0.5 + 35;
-              let my = (y + y1) * 0.5 + 95 + 15;
+              let my = (y0 + y1) * 0.5 + 95 + 15;
               let dist = hypot(mx - cx, my - cy);
               if (dist < bestDist) {
                 bestDist = dist;
@@ -380,11 +370,64 @@ function detectMobOnImage(img) {
           }
         }
       } else {
-        x++;
+        x += 2;
       }
     }
   }
   return best;
+}
+
+function dispatchTwoStageGesture(cx, cy, tx, ty, holdMs) {
+  try {
+    let svc = auto.service;
+    if (!svc) return false;
+    let Path = android.graphics.Path;
+    let GD = android.accessibilityservice.GestureDescription;
+    let SD = GD.StrokeDescription;
+    let Latch = java.util.concurrent.CountDownLatch;
+    let TimeUnit = java.util.concurrent.TimeUnit;
+
+    if (android.os.Build.VERSION.SDK_INT >= 26) {
+      let p1 = new Path();
+      p1.moveTo(cx, cy);
+      p1.lineTo(tx, ty);
+      let s1 = new SD(p1, 0, 45, true);
+      let b1 = new GD.Builder();
+      b1.addStroke(s1);
+
+      let doneLatch = new Latch(1);
+      let okFlag = [false];
+      let cb1 = new android.accessibilityservice.AccessibilityService.GestureResultCallback({
+        onCompleted: function () {
+          try {
+            let p2 = new Path();
+            p2.moveTo(tx, ty);
+            p2.lineTo(tx + 1, ty + 1);
+            let s2 = s1.continueStroke(p2, 0, Math.max(80, holdMs), false);
+            let b2 = new GD.Builder();
+            b2.addStroke(s2);
+            let cb2 = new android.accessibilityservice.AccessibilityService.GestureResultCallback({
+              onCompleted: function () { okFlag[0] = true; doneLatch.countDown(); },
+              onCancelled: function () { doneLatch.countDown(); }
+            });
+            if (!svc.dispatchGesture(b2.build(), cb2, null)) doneLatch.countDown();
+          } catch (e2) {
+            doneLatch.countDown();
+          }
+        },
+        onCancelled: function () {
+          doneLatch.countDown();
+        }
+      });
+      if (svc.dispatchGesture(b1.build(), cb1, null)) {
+        doneLatch.await(holdMs + 600, TimeUnit.MILLISECONDS);
+        if (okFlag[0]) return true;
+      }
+    }
+  } catch (e) {
+    console.warn("2-stage gesture err: " + e);
+  }
+  return false;
 }
 
 function dragJoystick(dx, dy, radiusPx, holdMs) {
@@ -395,20 +438,19 @@ function dragJoystick(dx, dy, radiusPx, holdMs) {
   let dist = hypot(dx, dy) || 1;
   let ux = dx / dist;
   let uy = -dy / dist;
-  let tx = Math.max(10, Math.min(W - 10, Math.round(cx + ux * radiusPx)));
-  let ty = Math.max(10, Math.min(H - 10, Math.round(cy + uy * radiusPx)));
+  let tx = Math.max(15, Math.min(W - 15, Math.round(cx + ux * radiusPx)));
+  let ty = Math.max(15, Math.min(H - 15, Math.round(cy + uy * radiusPx)));
 
-  // Build hold oscillation around target so Android PathMeasure keeps joystick pinned at max deflection
-  let pts = [[cx, cy], [tx, ty]];
-  let laps = Math.max(2, Math.round(holdMs / 35));
-  let px = Math.round(-uy * 4);
-  let py = Math.round(ux * 4);
-  for (let i = 0; i < laps; i++) {
-    let s = (i % 2 === 0) ? 1 : -1;
-    pts.push([tx + px * s, ty + py * s]);
+  if (dispatchTwoStageGesture(cx, cy, tx, ty, holdMs)) return true;
+
+  // Fallback: standard swipe (duration >= 120ms so Unity treats as drag, not tap)
+  let ok = false;
+  try {
+    ok = swipe(cx, cy, tx, ty, Math.max(120, holdMs));
+  } catch (e) {
+    console.error("swipe err: " + e);
   }
-  pts.push([tx, ty]);
-  gesture.apply(null, [holdMs + 30].concat(pts));
+  return ok;
 }
 
 function acceptReading(fresh, now) {
@@ -428,11 +470,10 @@ function acceptReading(fresh, now) {
   setXYText(fresh.x + "," + fresh.y);
 }
 
-// Floating UI
 let win = floaty.window(
   <vertical bg="#E60F172A" padding="8" w="230">
     <horizontal gravity="center_vertical">
-      <text id="title" text="TH Auto XY (Cloud)" textColor="#4ADE80" textSize="13sp" textStyle="bold" layout_weight="1" />
+      <text id="title" text="TH Auto XY v8 (Cloud)" textColor="#4ADE80" textSize="13sp" textStyle="bold" layout_weight="1" />
       <button id="btnMin" text="_" w="34" h="30" textSize="11sp" marginRight="4" />
       <button id="btnExit" text="X" w="34" h="30" textSize="11sp" />
     </horizontal>
@@ -527,10 +568,15 @@ win.btnCfg.click(function () {
     if (w !== null && Number(w) > 0) state.waitSec = Number(w);
     let t = dialogs.rawInput("Lệch tối đa (ô, nên để 0):", String(state.tol));
     if (t !== null && Number(t) >= 0) state.tol = Number(t);
+    let j = dialogs.rawInput("Tâm Joystick (x,y từ 0..1):", state.joyRel.x + "," + state.joyRel.y);
+    if (j !== null) {
+      let jm = /^([0-9.]+)\s*,\s*([0-9.]+)$/.exec(j.trim());
+      if (jm) state.joyRel = { x: Math.max(0.1, Math.min(0.9, Number(jm[1]))), y: Math.max(0.2, Math.min(0.9, Number(jm[2]))) };
+    }
     state.centerTile = dialogs.confirm("Bật canh tâm nhanh?", "Tự nhích nhẹ vào giữa ô đất khi tới nơi?");
     saveCfg();
     refreshLabels();
-    setStatus("Đã lưu: Đứng " + state.waitSec + "s | Lệch " + state.tol);
+    setStatus("Đã lưu: Đứng " + state.waitSec + "s | Joy " + state.joyRel.x + "," + state.joyRel.y);
   });
 });
 
@@ -563,7 +609,6 @@ win.btnToggle.click(function () {
   refreshLabels();
 });
 
-// Request MediaProjection & run main loop on background thread
 threads.start(function () {
   if (!requestScreenCapture(false)) {
     toast("Chưa cấp quyền chụp màn hình!");
@@ -574,152 +619,171 @@ threads.start(function () {
   setStatus("Sẵn sàng! Bấm BẮT ĐẦU để chạy.");
 
   while (true) {
-    let now = Date.now();
-    let img = captureScreen();
-    acceptReading(readXYFromImage(img), now);
-
-    if (!state.running) {
-      sleep(300);
-      continue;
-    }
-
-    if (!state.curPos || now - state.lastGoodAt > 5000) {
-      setStatus("Mất đọc tọa độ >5s (đang chờ...)");
-      sleep(350);
-      continue;
-    }
-
-    let wps = parseWaypoints(state.waypointsText);
-    if (!wps.length) {
-      state.running = false;
-      refreshLabels();
-      continue;
-    }
-    if (state.wpIdx >= wps.length) state.wpIdx = 0;
-    let target = wps[state.wpIdx];
-
-    if (state.huntMobs && now - state.lastMobScanAt >= 260) {
-      state.lastMobScanAt = now;
-      if (state.phase === "hunt") {
-        let mob = detectMobOnImage(img);
-        if (!mob) {
-          state.phase = "move";
-          state.centeredKey = "";
-          state.lastMovePos = null;
-          state.lastMoveChangeAt = now;
-          setStatus("Xong quái, về bãi (" + target.x + "," + target.y + ")");
-          sleep(120);
-          continue;
-        }
-        if (now - state.huntStartedAt > 5500) {
-          state.phase = "move";
-          state.huntCooldownUntil = now + 2500;
-          state.lastMovePos = null;
-          state.lastMoveChangeAt = now;
-          setStatus("Hết giờ đuổi quái, về bãi (" + target.x + "," + target.y + ")");
-          sleep(120);
-          continue;
-        }
-        if (mob.dist <= 46) {
-          setStatus("Đang đánh quái gần...");
-          sleep(300);
-        } else {
-          setStatus("Đang lao tới quái...");
-          dragJoystick(mob.mx - 180, 315 - mob.my, 76, 260);
-          sleep(120);
-        }
+    try {
+      let now = Date.now();
+      let img = captureScreen();
+      if (!img) {
+        sleep(150);
         continue;
-      } else if (now > state.huntCooldownUntil) {
-        let mob = detectMobOnImage(img);
-        if (mob) {
-          state.phase = "hunt";
-          state.huntStartedAt = now;
-          state.centeredKey = "";
+      }
+      acceptReading(readXYFromImage(img), now);
+
+      if (!state.running) {
+        sleep(300);
+        continue;
+      }
+
+      if (!state.curPos || now - state.lastGoodAt > 5000) {
+        setStatus("Mất đọc tọa độ >5s (đang chờ...)");
+        sleep(350);
+        continue;
+      }
+
+      let wps = parseWaypoints(state.waypointsText);
+      if (!wps.length) {
+        state.running = false;
+        refreshLabels();
+        continue;
+      }
+      if (state.wpIdx >= wps.length) state.wpIdx = 0;
+      let target = wps[state.wpIdx];
+
+      if (state.huntMobs && now - state.lastMobScanAt >= 420) {
+        state.lastMobScanAt = now;
+        if (state.phase === "hunt") {
+          let mob = detectMobOnImage(img);
+          if (!mob) {
+            state.phase = "move";
+            state.centeredKey = "";
+            state.lastMovePos = null;
+            state.lastMoveChangeAt = now;
+            setStatus("Xong quái, về bãi (" + target.x + "," + target.y + ")");
+            sleep(120);
+            continue;
+          }
+          if (now - state.huntStartedAt > 5500) {
+            state.phase = "move";
+            state.huntCooldownUntil = now + 2500;
+            state.lastMovePos = null;
+            state.lastMoveChangeAt = now;
+            setStatus("Hết giờ đuổi quái, về bãi (" + target.x + "," + target.y + ")");
+            sleep(120);
+            continue;
+          }
           if (mob.dist <= 46) {
-            setStatus("Thấy quái ngay cạnh, đứng đánh...");
+            setStatus("Đang đánh quái gần...");
             sleep(300);
           } else {
-            setStatus("Phát hiện quái, đang tới...");
-            dragJoystick(mob.mx - 180, 315 - mob.my, 76, 260);
-            sleep(120);
+            setStatus("Đang lao tới quái...");
+            if (!dragJoystick(mob.mx - 180, 315 - mob.my, 76, 260)) {
+              setStatus("Lỗi cử chỉ! Hãy bật lại Trợ năng.");
+              sleep(500);
+            } else {
+              sleep(90);
+            }
           }
           continue;
-        }
-      }
-    }
-
-    if (state.phase === "wait") {
-      if (Math.abs(target.x - state.curPos.x) > state.tol || Math.abs(target.y - state.curPos.y) > state.tol) {
-        state.phase = "move";
-        state.centeredKey = "";
-        state.lastMovePos = null;
-        state.lastMoveChangeAt = now;
-        setStatus("Lệch khỏi (" + target.x + "," + target.y + "), về lại...");
-        sleep(120);
-        continue;
-      }
-      let rem = Math.ceil((state.waitUntil - now) / 1000);
-      if (rem <= 0) {
-        state.wpIdx = (state.wpIdx + 1) % wps.length;
-        state.phase = "move";
-        state.lastMovePos = null;
-        state.lastMoveChangeAt = now;
-        let nxt = wps[state.wpIdx];
-        setStatus("Đi tới bãi " + (state.wpIdx + 1) + "/" + wps.length + ": (" + nxt.x + "," + nxt.y + ")");
-      } else {
-        setStatus("Đang farm bãi " + (state.wpIdx + 1) + "/" + wps.length + " (" + rem + "s)");
-      }
-      sleep(250);
-      continue;
-    }
-
-    let dx = target.x - state.curPos.x;
-    let dy = target.y - state.curPos.y;
-    if (Math.abs(dx) <= state.tol && Math.abs(dy) <= state.tol) {
-      let key = target.x + "," + target.y;
-      if (state.centerTile && state.tol === 0 && state.centeredKey !== key) {
-        state.centeredKey = key;
-        if (state.prevPos && (state.prevPos.x !== state.curPos.x || state.prevPos.y !== state.curPos.y)) {
-          let ex = sgn(state.curPos.x - state.prevPos.x);
-          let ey = sgn(state.curPos.y - state.prevPos.y);
-          if (ex !== 0 || ey !== 0) {
-            setStatus("Canh tâm (" + target.x + "," + target.y + ")...");
-            dragJoystick(ex, ey, 54, 65);
-            sleep(180);
+        } else if (now > state.huntCooldownUntil) {
+          let mob = detectMobOnImage(img);
+          if (mob) {
+            state.phase = "hunt";
+            state.huntStartedAt = now;
+            state.centeredKey = "";
+            if (mob.dist <= 46) {
+              setStatus("Thấy quái ngay cạnh, đứng đánh...");
+              sleep(300);
+            } else {
+              setStatus("Phát hiện quái, đang tới...");
+              dragJoystick(mob.mx - 180, 315 - mob.my, 76, 260);
+              sleep(90);
+            }
+            continue;
           }
         }
       }
-      state.phase = "wait";
-      state.waitUntil = Date.now() + state.waitSec * 1000;
-      setStatus("Đã tới (" + target.x + "," + target.y + "), farm " + state.waitSec + "s");
-      sleep(200);
-      continue;
-    }
 
-    state.centeredKey = "";
-    if (!state.lastMovePos || state.lastMovePos.x !== state.curPos.x || state.lastMovePos.y !== state.curPos.y) {
-      state.lastMovePos = { x: state.curPos.x, y: state.curPos.y };
-      state.lastMoveChangeAt = now;
-    } else if (now - state.lastMoveChangeAt > 3000) {
-      setStatus("Vướng vật cản (" + state.curPos.x + "," + state.curPos.y + "), lách...");
-      dragJoystick(-dy, dx, 68, 220);
-      state.lastMoveChangeAt = Date.now();
-      sleep(180);
-      continue;
-    }
+      if (state.phase === "wait") {
+        if (Math.abs(target.x - state.curPos.x) > state.tol || Math.abs(target.y - state.curPos.y) > state.tol) {
+          state.phase = "move";
+          state.centeredKey = "";
+          state.lastMovePos = null;
+          state.lastMoveChangeAt = now;
+          setStatus("Lệch khỏi (" + target.x + "," + target.y + "), về lại...");
+          sleep(120);
+          continue;
+        }
+        let rem = Math.ceil((state.waitUntil - now) / 1000);
+        if (rem <= 0) {
+          state.wpIdx = (state.wpIdx + 1) % wps.length;
+          state.phase = "move";
+          state.lastMovePos = null;
+          state.lastMoveChangeAt = now;
+          let nxt = wps[state.wpIdx];
+          setStatus("Đi tới bãi " + (state.wpIdx + 1) + "/" + wps.length + ": (" + nxt.x + "," + nxt.y + ")");
+        } else {
+          setStatus("Đang farm bãi " + (state.wpIdx + 1) + "/" + wps.length + " (" + rem + "s)");
+        }
+        sleep(250);
+        continue;
+      }
 
-    let maxDiff = Math.max(Math.abs(dx), Math.abs(dy));
-    if (maxDiff <= 2) {
-      let holdMs = maxDiff === 1 ? 65 : 100;
-      setStatus("Áp sát (" + target.x + "," + target.y + ") | Hiện: (" + state.curPos.x + "," + state.curPos.y + ")");
-      dragJoystick(dx, dy, 60, holdMs);
-      sleep(170);
-    } else {
-      let rad = maxDiff <= 4 ? 68 : 88;
-      let runMs = maxDiff <= 4 ? 220 : 380;
-      setStatus("Chạy tới (" + target.x + "," + target.y + ") | Hiện: (" + state.curPos.x + "," + state.curPos.y + ")");
-      dragJoystick(dx, dy, rad, runMs);
-      sleep(110);
+      let dx = target.x - state.curPos.x;
+      let dy = target.y - state.curPos.y;
+      if (Math.abs(dx) <= state.tol && Math.abs(dy) <= state.tol) {
+        let key = target.x + "," + target.y;
+        if (state.centerTile && state.tol === 0 && state.centeredKey !== key) {
+          state.centeredKey = key;
+          if (state.prevPos && (state.prevPos.x !== state.curPos.x || state.prevPos.y !== state.curPos.y)) {
+            let ex = sgn(state.curPos.x - state.prevPos.x);
+            let ey = sgn(state.curPos.y - state.prevPos.y);
+            if (ex !== 0 || ey !== 0) {
+              setStatus("Canh tâm (" + target.x + "," + target.y + ")...");
+              dragJoystick(ex, ey, 64, 90);
+              sleep(160);
+            }
+          }
+        }
+        state.phase = "wait";
+        state.waitUntil = Date.now() + state.waitSec * 1000;
+        setStatus("Đã tới (" + target.x + "," + target.y + "), farm " + state.waitSec + "s");
+        sleep(200);
+        continue;
+      }
+
+      state.centeredKey = "";
+      if (!state.lastMovePos || state.lastMovePos.x !== state.curPos.x || state.lastMovePos.y !== state.curPos.y) {
+        state.lastMovePos = { x: state.curPos.x, y: state.curPos.y };
+        state.lastMoveChangeAt = now;
+      } else if (now - state.lastMoveChangeAt > 3000) {
+        setStatus("Vướng vật cản (" + state.curPos.x + "," + state.curPos.y + "), lách...");
+        dragJoystick(-dy, dx, 74, 220);
+        state.lastMoveChangeAt = Date.now();
+        sleep(150);
+        continue;
+      }
+
+      let maxDiff = Math.max(Math.abs(dx), Math.abs(dy));
+      let okMove = false;
+      if (maxDiff <= 2) {
+        let holdMs = maxDiff === 1 ? 85 : 120;
+        setStatus("Áp sát (" + target.x + "," + target.y + ") | Hiện: (" + state.curPos.x + "," + state.curPos.y + ")");
+        okMove = dragJoystick(dx, dy, 68, holdMs);
+        sleep(150);
+      } else {
+        let rad = maxDiff <= 4 ? 72 : 90;
+        let runMs = maxDiff <= 4 ? 220 : 380;
+        setStatus("Chạy tới (" + target.x + "," + target.y + ") | Hiện: (" + state.curPos.x + "," + state.curPos.y + ")");
+        okMove = dragJoystick(dx, dy, rad, runMs);
+        sleep(90);
+      }
+      if (!okMove) {
+        setStatus("Lỗi không kéo được (kiểm tra Trợ năng)!");
+        sleep(600);
+      }
+    } catch (err) {
+      console.error("Loop err: " + err);
+      setStatus("Lỗi: " + err);
+      sleep(800);
     }
   }
 });
