@@ -2,6 +2,23 @@
 
 auto.waitFor();
 
+(function stopOldInstances() {
+  try {
+    let me = engines.myEngine();
+    let mySrc = String(me.getSource() || "");
+    let all = engines.all();
+    let stopped = false;
+    for (let i = 0; i < all.length; i++) {
+      let eng = all[i];
+      if (eng !== me && String(eng.getSource() || "") === mySrc) {
+        eng.forceStop();
+        stopped = true;
+      }
+    }
+    if (stopped) sleep(250);
+  } catch (e) {}
+})();
+
 function hypot(a, b) { return Math.sqrt(a * a + b * b); }
 function sgn(v) { return v > 0 ? 1 : (v < 0 ? -1 : 0); }
 
@@ -65,6 +82,7 @@ for (let ch in RAW_TMPLS) {
 })();
 
 let state = {
+  alive: true,
   running: false,
   minimized: false,
   joyRel: STORAGE.get("joyRel", { x: 0.50, y: 0.71 }),
@@ -425,12 +443,15 @@ function dispatchTwoStageGesture(cx, cy, tx, ty, holdMs) {
       }
     }
   } catch (e) {
-    console.warn("2-stage gesture err: " + e);
+    let em = String(e || "");
+    if (em.indexOf("InterruptedException") !== -1) throw e;
+    console.warn("2-stage gesture err: " + em);
   }
   return false;
 }
 
 function dragJoystick(dx, dy, radiusPx, holdMs) {
+  if (!state.alive) return false;
   let W = device.width;
   let H = device.height;
   let cx = Math.round(state.joyRel.x * W);
@@ -448,7 +469,9 @@ function dragJoystick(dx, dy, radiusPx, holdMs) {
   try {
     ok = swipe(cx, cy, tx, ty, Math.max(120, holdMs));
   } catch (e) {
-    console.error("swipe err: " + e);
+    let em = String(e || "");
+    if (em.indexOf("InterruptedException") !== -1) throw e;
+    console.error("swipe err: " + em);
   }
   return ok;
 }
@@ -473,7 +496,7 @@ function acceptReading(fresh, now) {
 let win = floaty.window(
   <vertical bg="#E60F172A" padding="8" w="230">
     <horizontal gravity="center_vertical">
-      <text id="title" text="TH Auto XY v8 (Cloud)" textColor="#4ADE80" textSize="13sp" textStyle="bold" layout_weight="1" />
+      <text id="title" text="TH Auto XY v8.1 (Cloud)" textColor="#4ADE80" textSize="13sp" textStyle="bold" layout_weight="1" />
       <button id="btnMin" text="_" w="34" h="30" textSize="11sp" marginRight="4" />
       <button id="btnExit" text="X" w="34" h="30" textSize="11sp" />
     </horizontal>
@@ -514,20 +537,45 @@ win.setPosition(16, 120);
 })();
 
 function setXYText(t) {
-  ui.run(function () { win.txtXY.setText(t); });
+  if (!state.alive) return;
+  try { ui.run(function () { if (state.alive) win.txtXY.setText(t); }); } catch (e) {}
 }
 function setStatus(msg) {
-  ui.run(function () { win.txtStatus.setText(msg); });
+  if (!state.alive) return;
+  try { ui.run(function () { if (state.alive) win.txtStatus.setText(msg); }); } catch (e) {}
 }
 function refreshLabels() {
-  ui.run(function () {
-    win.txtWps.setText("Bãi: " + state.waypointsText);
-    win.btnHunt.setText("Săn quái: " + (state.huntMobs ? "BẬT" : "TẮT"));
-    win.btnToggle.setText(state.running ? "DỪNG LẠI" : "BẮT ĐẦU");
-    win.btnToggle.setBackgroundColor(colors.parseColor(state.running ? "#F59E0B" : "#22C55E"));
-  });
+  if (!state.alive) return;
+  try {
+    ui.run(function () {
+      if (!state.alive) return;
+      win.txtWps.setText("Bãi: " + state.waypointsText);
+      win.btnHunt.setText("Săn quái: " + (state.huntMobs ? "BẬT" : "TẮT"));
+      win.btnToggle.setText(state.running ? "DỪNG LẠI" : "BẮT ĐẦU");
+      win.btnToggle.setBackgroundColor(colors.parseColor(state.running ? "#F59E0B" : "#22C55E"));
+    });
+  } catch (e) {}
 }
 refreshLabels();
+
+function shutdownScript() {
+  if (!state.alive) return;
+  state.alive = false;
+  state.running = false;
+  try { ui.run(function () { try { win.close(); } catch (e) {} }); } catch (e) {}
+  threads.start(function () {
+    sleep(80);
+    try { engines.myEngine().forceStop(); } catch (e) { exit(); }
+  });
+}
+
+try {
+  events.on("exit", function () {
+    state.alive = false;
+    state.running = false;
+    try { win.close(); } catch (e) {}
+  });
+} catch (e) {}
 
 win.btnMin.click(function () {
   state.minimized = !state.minimized;
@@ -537,8 +585,7 @@ win.btnMin.click(function () {
 });
 
 win.btnExit.click(function () {
-  state.running = false;
-  exit();
+  shutdownScript();
 });
 
 win.btnAdd.click(function () {
@@ -610,15 +657,24 @@ win.btnToggle.click(function () {
 });
 
 threads.start(function () {
-  if (!requestScreenCapture(false)) {
-    toast("Chưa cấp quyền chụp màn hình!");
-    setStatus("Thiếu quyền chụp màn hình!");
+  try {
+    if (!requestScreenCapture(false)) {
+      toast("Chưa cấp quyền chụp màn hình!");
+      setStatus("Thiếu quyền chụp màn hình!");
+      return;
+    }
+  } catch (eCap) {
+    let capMsg = String(eCap || "");
+    if (capMsg.indexOf("ScriptInterruptedException") === -1) {
+      console.error("ScreenCap err: " + capMsg);
+      setStatus("Lỗi cấp quyền chụp màn hình!");
+    }
     return;
   }
   state.capReady = true;
   setStatus("Sẵn sàng! Bấm BẮT ĐẦU để chạy.");
 
-  while (true) {
+  while (state.alive) {
     try {
       let now = Date.now();
       let img = captureScreen();
@@ -781,8 +837,12 @@ threads.start(function () {
         sleep(600);
       }
     } catch (err) {
-      console.error("Loop err: " + err);
-      setStatus("Lỗi: " + err);
+      let errMsg = String(err || "");
+      if (!state.alive || errMsg.indexOf("ScriptInterruptedException") !== -1 || errMsg.indexOf("InterruptedException") !== -1) {
+        break;
+      }
+      console.error("Loop err: " + errMsg);
+      setStatus("Lỗi: " + errMsg);
       sleep(800);
     }
   }
