@@ -5,17 +5,22 @@ auto.waitFor();
 (function stopOldInstances() {
   try {
     let me = engines.myEngine();
+    let myId = typeof me.getId === "function" ? me.getId() : me.id;
     let mySrc = String(me.getSource() || "");
     let all = engines.all();
     let stopped = false;
     for (let i = 0; i < all.length; i++) {
       let eng = all[i];
-      if (eng !== me && String(eng.getSource() || "") === mySrc) {
+      if (!eng) continue;
+      let engId = typeof eng.getId === "function" ? eng.getId() : eng.id;
+      let isOther = (myId != null && engId != null) ? (engId !== myId) : !eng.equals(me);
+      let src = String(eng.getSource() || "");
+      if (isOther && (src === mySrc || src.indexOf("th.js") !== -1)) {
         eng.forceStop();
         stopped = true;
       }
     }
-    if (stopped) sleep(250);
+    if (stopped) sleep(350);
   } catch (e) {}
 })();
 
@@ -450,8 +455,166 @@ function dispatchTwoStageGesture(cx, cy, tx, ty, holdMs) {
   return false;
 }
 
+let joyHold = {
+  stroke: null,
+  inflight: false,
+  latch: null,
+  ok: false,
+  curX: 0,
+  curY: 0,
+  startedAt: 0,
+  lastUpdateAt: 0,
+  wiggle: 1
+};
+
+function awaitJoyInflight(timeoutMs) {
+  if (!joyHold.inflight || !joyHold.latch) return true;
+  try {
+    joyHold.latch.await(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS);
+  } catch (e) {
+    let em = String(e || "");
+    if (em.indexOf("InterruptedException") !== -1) throw e;
+  }
+  return !joyHold.inflight;
+}
+
+function releaseJoystick() {
+  try {
+    awaitJoyInflight(500);
+    if (!joyHold.stroke) return;
+    let svc = auto.service;
+    if (svc && android.os.Build.VERSION.SDK_INT >= 26) {
+      let Path = android.graphics.Path;
+      let GD = android.accessibilityservice.GestureDescription;
+      let Latch = java.util.concurrent.CountDownLatch;
+      let TimeUnit = java.util.concurrent.TimeUnit;
+      let pEnd = new Path();
+      pEnd.moveTo(joyHold.curX, joyHold.curY);
+      pEnd.lineTo(joyHold.curX + 1, joyHold.curY + 1);
+      let sEnd = joyHold.stroke.continueStroke(pEnd, 0, 25, false);
+      let bEnd = new GD.Builder();
+      bEnd.addStroke(sEnd);
+      let endLatch = new Latch(1);
+      let cbEnd = new android.accessibilityservice.AccessibilityService.GestureResultCallback({
+        onCompleted: function () { endLatch.countDown(); },
+        onCancelled: function () { endLatch.countDown(); }
+      });
+      if (svc.dispatchGesture(bEnd.build(), cbEnd, null)) {
+        endLatch.await(300, TimeUnit.MILLISECONDS);
+      }
+    }
+  } catch (e) {
+    let em = String(e || "");
+    if (em.indexOf("InterruptedException") !== -1) throw e;
+  } finally {
+    joyHold.stroke = null;
+    joyHold.inflight = false;
+    joyHold.latch = null;
+    joyHold.ok = false;
+  }
+}
+
+function holdJoystick(dx, dy, radiusPx, segMs) {
+  if (!state.alive) return false;
+  try {
+    let svc = auto.service;
+    if (!svc || android.os.Build.VERSION.SDK_INT < 26) {
+      return dragJoystick(dx, dy, radiusPx, segMs);
+    }
+    let W = device.width;
+    let H = device.height;
+    let cx = Math.round(state.joyRel.x * W);
+    let cy = Math.round(state.joyRel.y * H);
+    let dist = hypot(dx, dy) || 1;
+    let ux = dx / dist;
+    let uy = -dy / dist;
+    let nx = Math.max(15, Math.min(W - 15, Math.round(cx + ux * radiusPx)));
+    let ny = Math.max(15, Math.min(H - 15, Math.round(cy + uy * radiusPx)));
+
+    awaitJoyInflight(segMs + 450);
+
+    let now = Date.now();
+    if (joyHold.stroke && (!joyHold.ok || now - joyHold.startedAt > 45000 || now - joyHold.lastUpdateAt > 2000)) {
+      releaseJoystick();
+    }
+
+    let Path = android.graphics.Path;
+    let GD = android.accessibilityservice.GestureDescription;
+    let SD = GD.StrokeDescription;
+    let Latch = java.util.concurrent.CountDownLatch;
+
+    let tx = nx;
+    let ty = ny;
+    let s;
+    let isFirst = !joyHold.stroke;
+    let dur = isFirst ? 95 : Math.max(110, segMs);
+    if (isFirst) {
+      let p1 = new Path();
+      p1.moveTo(cx, cy);
+      p1.lineTo(tx, ty);
+      s = new SD(p1, 0, dur, true);
+      joyHold.startedAt = now;
+    } else {
+      if (tx === joyHold.curX && ty === joyHold.curY) {
+        tx = Math.max(15, Math.min(W - 15, tx + joyHold.wiggle));
+        joyHold.wiggle = -joyHold.wiggle;
+      }
+      let pNext = new Path();
+      pNext.moveTo(joyHold.curX, joyHold.curY);
+      pNext.lineTo(tx, ty);
+      s = joyHold.stroke.continueStroke(pNext, 0, dur, true);
+    }
+
+    let b = new GD.Builder();
+    b.addStroke(s);
+    let curLatch = new Latch(1);
+    let curStroke = s;
+    let endX = tx;
+    let endY = ty;
+    joyHold.latch = curLatch;
+    joyHold.ok = false;
+    joyHold.inflight = true;
+    joyHold.lastUpdateAt = now;
+
+    let cb = new android.accessibilityservice.AccessibilityService.GestureResultCallback({
+      onCompleted: function () {
+        joyHold.ok = true;
+        joyHold.curX = endX;
+        joyHold.curY = endY;
+        joyHold.stroke = curStroke;
+        joyHold.inflight = false;
+        curLatch.countDown();
+      },
+      onCancelled: function () {
+        joyHold.ok = false;
+        joyHold.stroke = null;
+        joyHold.inflight = false;
+        curLatch.countDown();
+      }
+    });
+
+    if (svc.dispatchGesture(b.build(), cb, null)) {
+      return true;
+    }
+    joyHold.inflight = false;
+    joyHold.stroke = null;
+    if (!isFirst) {
+      // Retry cleanly as a fresh stroke if continueStroke was rejected
+      return holdJoystick(dx, dy, radiusPx, segMs);
+    }
+  } catch (e) {
+    let em = String(e || "");
+    if (em.indexOf("InterruptedException") !== -1) throw e;
+    console.warn("holdJoystick err: " + em);
+    joyHold.inflight = false;
+    joyHold.stroke = null;
+  }
+  return false;
+}
+
 function dragJoystick(dx, dy, radiusPx, holdMs) {
   if (!state.alive) return false;
+  releaseJoystick();
   let W = device.width;
   let H = device.height;
   let cx = Math.round(state.joyRel.x * W);
@@ -496,7 +659,7 @@ function acceptReading(fresh, now) {
 let win = floaty.window(
   <vertical bg="#E60F172A" padding="8" w="230">
     <horizontal gravity="center_vertical">
-      <text id="title" text="TH Auto XY v8.1 (Cloud)" textColor="#4ADE80" textSize="13sp" textStyle="bold" layout_weight="1" />
+      <text id="title" text="TH Auto XY v9 (Cloud)" textColor="#4ADE80" textSize="13sp" textStyle="bold" layout_weight="1" />
       <button id="btnMin" text="_" w="34" h="30" textSize="11sp" marginRight="4" />
       <button id="btnExit" text="X" w="34" h="30" textSize="11sp" />
     </horizontal>
@@ -562,6 +725,7 @@ function shutdownScript() {
   if (!state.alive) return;
   state.alive = false;
   state.running = false;
+  try { releaseJoystick(); } catch (e) {}
   try { ui.run(function () { try { win.close(); } catch (e) {} }); } catch (e) {}
   threads.start(function () {
     sleep(80);
@@ -573,6 +737,7 @@ try {
   events.on("exit", function () {
     state.alive = false;
     state.running = false;
+    try { releaseJoystick(); } catch (e) {}
     try { win.close(); } catch (e) {}
   });
 } catch (e) {}
@@ -685,18 +850,21 @@ threads.start(function () {
       acceptReading(readXYFromImage(img), now);
 
       if (!state.running) {
-        sleep(300);
+        releaseJoystick();
+        sleep(250);
         continue;
       }
 
       if (!state.curPos || now - state.lastGoodAt > 5000) {
+        releaseJoystick();
         setStatus("Mất đọc tọa độ >5s (đang chờ...)");
-        sleep(350);
+        sleep(300);
         continue;
       }
 
       let wps = parseWaypoints(state.waypointsText);
       if (!wps.length) {
+        releaseJoystick();
         state.running = false;
         refreshLabels();
         continue;
@@ -704,8 +872,7 @@ threads.start(function () {
       if (state.wpIdx >= wps.length) state.wpIdx = 0;
       let target = wps[state.wpIdx];
 
-      if (state.huntMobs && now - state.lastMobScanAt >= 420) {
-        state.lastMobScanAt = now;
+      if (state.huntMobs) {
         if (state.phase === "hunt") {
           let mob = detectMobOnImage(img);
           if (!mob) {
@@ -714,44 +881,48 @@ threads.start(function () {
             state.lastMovePos = null;
             state.lastMoveChangeAt = now;
             setStatus("Xong quái, về bãi (" + target.x + "," + target.y + ")");
-            sleep(120);
+            sleep(40);
             continue;
           }
           if (now - state.huntStartedAt > 5500) {
+            releaseJoystick();
             state.phase = "move";
             state.huntCooldownUntil = now + 2500;
             state.lastMovePos = null;
             state.lastMoveChangeAt = now;
             setStatus("Hết giờ đuổi quái, về bãi (" + target.x + "," + target.y + ")");
-            sleep(120);
+            sleep(60);
             continue;
           }
           if (mob.dist <= 46) {
+            releaseJoystick();
             setStatus("Đang đánh quái gần...");
-            sleep(300);
+            sleep(260);
           } else {
             setStatus("Đang lao tới quái...");
-            if (!dragJoystick(mob.mx - 180, 315 - mob.my, 76, 260)) {
+            if (!holdJoystick(mob.mx - 180, 315 - mob.my, 86, 125)) {
               setStatus("Lỗi cử chỉ! Hãy bật lại Trợ năng.");
               sleep(500);
             } else {
-              sleep(90);
+              sleep(15);
             }
           }
           continue;
-        } else if (now > state.huntCooldownUntil) {
+        } else if (now > state.huntCooldownUntil && now - state.lastMobScanAt >= 280) {
+          state.lastMobScanAt = now;
           let mob = detectMobOnImage(img);
           if (mob) {
             state.phase = "hunt";
             state.huntStartedAt = now;
             state.centeredKey = "";
             if (mob.dist <= 46) {
+              releaseJoystick();
               setStatus("Thấy quái ngay cạnh, đứng đánh...");
-              sleep(300);
+              sleep(260);
             } else {
               setStatus("Phát hiện quái, đang tới...");
-              dragJoystick(mob.mx - 180, 315 - mob.my, 76, 260);
-              sleep(90);
+              holdJoystick(mob.mx - 180, 315 - mob.my, 86, 125);
+              sleep(15);
             }
             continue;
           }
@@ -759,13 +930,14 @@ threads.start(function () {
       }
 
       if (state.phase === "wait") {
+        releaseJoystick();
         if (Math.abs(target.x - state.curPos.x) > state.tol || Math.abs(target.y - state.curPos.y) > state.tol) {
           state.phase = "move";
           state.centeredKey = "";
           state.lastMovePos = null;
           state.lastMoveChangeAt = now;
           setStatus("Lệch khỏi (" + target.x + "," + target.y + "), về lại...");
-          sleep(120);
+          sleep(60);
           continue;
         }
         let rem = Math.ceil((state.waitUntil - now) / 1000);
@@ -786,6 +958,7 @@ threads.start(function () {
       let dx = target.x - state.curPos.x;
       let dy = target.y - state.curPos.y;
       if (Math.abs(dx) <= state.tol && Math.abs(dy) <= state.tol) {
+        releaseJoystick();
         let key = target.x + "," + target.y;
         if (state.centerTile && state.tol === 0 && state.centeredKey !== key) {
           state.centeredKey = key;
@@ -794,15 +967,15 @@ threads.start(function () {
             let ey = sgn(state.curPos.y - state.prevPos.y);
             if (ex !== 0 || ey !== 0) {
               setStatus("Canh tâm (" + target.x + "," + target.y + ")...");
-              dragJoystick(ex, ey, 64, 90);
-              sleep(160);
+              dragJoystick(ex, ey, 64, 80);
+              sleep(150);
             }
           }
         }
         state.phase = "wait";
         state.waitUntil = Date.now() + state.waitSec * 1000;
         setStatus("Đã tới (" + target.x + "," + target.y + "), farm " + state.waitSec + "s");
-        sleep(200);
+        sleep(180);
         continue;
       }
 
@@ -812,27 +985,30 @@ threads.start(function () {
         state.lastMoveChangeAt = now;
       } else if (now - state.lastMoveChangeAt > 3000) {
         setStatus("Vướng vật cản (" + state.curPos.x + "," + state.curPos.y + "), lách...");
-        dragJoystick(-dy, dx, 74, 220);
+        dragJoystick(-dy, dx, 76, 220);
         state.lastMoveChangeAt = Date.now();
-        sleep(150);
+        sleep(100);
         continue;
       }
 
       let maxDiff = Math.max(Math.abs(dx), Math.abs(dy));
       let okMove = false;
-      if (maxDiff <= 2) {
-        let holdMs = maxDiff === 1 ? 85 : 120;
-        setStatus("Áp sát (" + target.x + "," + target.y + ") | Hiện: (" + state.curPos.x + "," + state.curPos.y + ")");
-        okMove = dragJoystick(dx, dy, 68, holdMs);
-        sleep(150);
+      if (maxDiff <= 1) {
+        setStatus("Áp sát (" + target.x + "," + target.y + ") | (" + state.curPos.x + "," + state.curPos.y + ")");
+        okMove = dragJoystick(dx, dy, 62, 75);
+        sleep(135);
+      } else if (maxDiff === 2) {
+        setStatus("Giảm tốc tới (" + target.x + "," + target.y + ") | (" + state.curPos.x + "," + state.curPos.y + ")");
+        okMove = holdJoystick(dx, dy, 54, 110);
+        sleep(15);
       } else {
-        let rad = maxDiff <= 4 ? 72 : 90;
-        let runMs = maxDiff <= 4 ? 220 : 380;
-        setStatus("Chạy tới (" + target.x + "," + target.y + ") | Hiện: (" + state.curPos.x + "," + state.curPos.y + ")");
-        okMove = dragJoystick(dx, dy, rad, runMs);
-        sleep(90);
+        let rad = maxDiff <= 4 ? 72 : 92;
+        setStatus("Lướt mượt tới (" + target.x + "," + target.y + ") | (" + state.curPos.x + "," + state.curPos.y + ")");
+        okMove = holdJoystick(dx, dy, rad, 135);
+        sleep(15);
       }
       if (!okMove) {
+        releaseJoystick();
         setStatus("Lỗi không kéo được (kiểm tra Trợ năng)!");
         sleep(600);
       }
